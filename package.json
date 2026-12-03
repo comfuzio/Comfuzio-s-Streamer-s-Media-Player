@@ -1,7 +1,7 @@
 {
   "name": "comfuzio-streamer-media-player",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Desktop music player and chat song-request bot for live streamers",
   "license": "UNLICENSED",
   "author": "Comfuzio",
