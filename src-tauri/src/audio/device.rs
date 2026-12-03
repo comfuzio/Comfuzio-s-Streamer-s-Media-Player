@@ -3,12 +3,18 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use crate::error::{AppError, AppResult};
 use crate::model::OutputDevice;
 
+/// Human-readable device name. Same string cpal 0.16's `name()` returned, so
+/// output devices saved in settings by name keep matching.
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_string())
+}
+
 pub fn list_output_devices() -> AppResult<Vec<OutputDevice>> {
     let host = cpal::default_host();
-    let default_name = host.default_output_device().and_then(|d| d.name().ok());
+    let default_name = host.default_output_device().as_ref().and_then(device_name);
     let mut out: Vec<OutputDevice> = Vec::new();
     for device in host.output_devices().map_err(|e| AppError::Audio(e.to_string()))? {
-        let Ok(name) = device.name() else { continue };
+        let Some(name) = device_name(&device) else { continue };
         if out.iter().any(|d| d.name == name) {
             continue;
         }
@@ -22,7 +28,7 @@ pub fn open_output_device(name: Option<&str>) -> AppResult<cpal::Device> {
     let host = cpal::default_host();
     if let Some(wanted) = name {
         if let Ok(mut devices) = host.output_devices() {
-            if let Some(d) = devices.find(|d| d.name().ok().as_deref() == Some(wanted)) {
+            if let Some(d) = devices.find(|d| device_name(d).as_deref() == Some(wanted)) {
                 return Ok(d);
             }
         }

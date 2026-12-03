@@ -260,7 +260,7 @@ impl EngineThread {
         let supported = device.default_output_config().map_err(|e| AppError::Audio(format!("output config: {e}")))?;
         let sample_format = supported.sample_format();
         let config: StreamConfig = supported.config();
-        let out_rate = config.sample_rate.0;
+        let out_rate = config.sample_rate;
         let channels = usize::from(config.channels.max(1));
 
         let (prod, cons) = HeapRb::<f32>::new(out_rate as usize * channels * RING_SECONDS).split();
@@ -325,7 +325,7 @@ where
     let mut scratch = vec![0.0f32; 16_384];
     let mut gain = volume_to_gain(shared.volume.load(Ordering::Relaxed));
     // ~10 ms smoothing time constant at 48 kHz: no zipper noise on volume changes.
-    let smoothing = 1.0 / (config.sample_rate.0 as f32 * 0.01);
+    let smoothing = 1.0 / (config.sample_rate as f32 * 0.01);
 
     device
         .build_output_stream(
