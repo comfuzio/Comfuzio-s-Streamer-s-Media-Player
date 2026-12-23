@@ -17,6 +17,6 @@ export default defineConfig({
   build: {
     target: "es2023",
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
-    minify: process.env.TAURI_ENV_DEBUG ? false : "esbuild",
+    minify: process.env.TAURI_ENV_DEBUG ? false : "oxc",
   },
 });
