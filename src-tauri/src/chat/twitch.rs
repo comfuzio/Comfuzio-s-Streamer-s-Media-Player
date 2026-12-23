@@ -556,6 +556,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn eventsub_handshake_against_twitch() {
+        crate::install_tls_provider();
         let (_ws, welcome) = connect(EVENTSUB_URL).await.expect("handshake");
         let id = welcome["session"]["id"].as_str().expect("session id");
         println!("session {id}, keepalive window {:?}", keepalive_window(&welcome));

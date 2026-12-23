@@ -209,7 +209,9 @@ fn decode(job: &DecodeJob<'_>, prod: &mut HeapProd<f32>, state: &SessionState) -
 
         // After an accurate seek, drop frames that precede the target.
         let mut first_frame = 0usize;
-        let pts = packet.pts.get();
+        // `pts` is that of the undecoded packet; the decoder has already removed
+        // `trim_start` frames of encoder delay from it.
+        let pts = packet.pts.get() + packet.trim_start.get() as i64;
         if pts < skip_until_ts {
             let skip = (skip_until_ts - pts) as usize;
             if skip >= frames {

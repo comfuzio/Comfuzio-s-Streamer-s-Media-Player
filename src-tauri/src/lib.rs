@@ -20,6 +20,15 @@ mod util;
 use tauri::{Manager, RunEvent};
 use tracing_subscriber::EnvFilter;
 
+/// Picks rustls's process-wide crypto provider. tokio-tungstenite relies on it, and
+/// rustls refuses to guess when more than one backend is compiled in (some
+/// dependencies also enable ring). aws-lc-rs supports post-quantum key exchange.
+pub(crate) fn install_tls_provider() {
+    if rustls::crypto::aws_lc_rs::default_provider().install_default().is_err() {
+        tracing::warn!("a rustls crypto provider was already installed");
+    }
+}
+
 pub fn run() {
     // Must run before any other thread exists (mutates the environment on Linux).
     audio::identity::configure_process_audio_identity();
@@ -30,12 +39,7 @@ pub fn run() {
         )
         .init();
 
-    // tokio-tungstenite takes rustls's process-wide provider, and rustls refuses
-    // to guess when more than one backend is compiled in (ring comes in through
-    // tokio-tungstenite). aws-lc-rs supports post-quantum key exchange.
-    if rustls::crypto::aws_lc_rs::default_provider().install_default().is_err() {
-        tracing::warn!("a rustls crypto provider was already installed");
-    }
+    install_tls_provider();
 
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]

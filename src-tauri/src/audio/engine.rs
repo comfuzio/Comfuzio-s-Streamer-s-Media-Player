@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
@@ -21,7 +21,10 @@ use crate::error::{AppError, AppResult};
 
 /// Seconds of decoded audio buffered ahead of the output callback.
 const RING_SECONDS: usize = 2;
+/// Consecutive stream rebuilds allowed before the track is given up.
 const MAX_STREAM_RECOVERIES: u32 = 3;
+/// A stream that ran this long was healthy, so its failure starts a new count.
+const STABLE_STREAM: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
@@ -149,6 +152,7 @@ struct Session {
     path: PathBuf,
     generation: u64,
     recoveries: u32,
+    opened_at: Instant,
     reported: bool,
 }
 
@@ -160,6 +164,17 @@ impl Drop for Session {
         if let Some(handle) = self.decoder.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Recoveries that still count against a stream that failed after `ran_for`.
+/// Only failures in quick succession mean the output is really broken; on Windows
+/// every change of the default device also ends the stream.
+fn prior_recoveries(recoveries: u32, ran_for: Duration) -> u32 {
+    if ran_for >= STABLE_STREAM {
+        0
+    } else {
+        recoveries
     }
 }
 
@@ -191,7 +206,8 @@ impl EngineThread {
                 }
                 Ok(Command::SetDevice(device)) => {
                     self.device = device;
-                    self.reopen_current(false);
+                    let recoveries = self.session.as_ref().map_or(0, |s| s.recoveries);
+                    self.reopen_current(recoveries);
                 }
                 Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.session = None;
@@ -217,11 +233,10 @@ impl EngineThread {
     }
 
     /// Rebuilds the current session at its current position (device change or loss).
-    fn reopen_current(&mut self, is_recovery: bool) {
+    fn reopen_current(&mut self, recoveries: u32) {
         let Some(s) = self.session.take() else { return };
         let position = position_of(&self.shared);
         let (path, generation) = (s.path.clone(), s.generation);
-        let recoveries = s.recoveries + u32::from(is_recovery);
         drop(s);
         self.shared.base_ms.store(position, Ordering::Release);
         self.shared.frames_played.store(0, Ordering::Release);
@@ -232,13 +247,14 @@ impl EngineThread {
         let Some(s) = self.session.as_mut() else { return };
         if let Some(err) = s.state.take_stream_error() {
             let generation = s.generation;
-            if s.recoveries >= MAX_STREAM_RECOVERIES {
+            let recoveries = prior_recoveries(s.recoveries, s.opened_at.elapsed());
+            if recoveries >= MAX_STREAM_RECOVERIES {
                 self.session = None;
                 self.shared.active.store(false, Ordering::Release);
                 let _ = self.events.send(EngineEvent::Failed { generation, message: format!("output device error: {err}") });
             } else {
                 tracing::warn!(%err, "audio stream error; reopening output");
-                self.reopen_current(true);
+                self.reopen_current(recoveries + 1);
             }
             return;
         }
@@ -288,6 +304,7 @@ impl EngineThread {
             path,
             generation,
             recoveries: 0,
+            opened_at: Instant::now(),
             reported: false,
         };
 
@@ -364,9 +381,9 @@ where
                 }
             },
             move |err: cpal::Error| {
-                // A stream on the default device follows a new system default by
-                // itself (WASAPI) and only reports it; rebuilding would glitch and
-                // count towards MAX_STREAM_RECOVERIES.
+                // On macOS and PipeWire a stream on the default device follows a new
+                // system default by itself and only reports it, so keep it running.
+                // Windows reports StreamInvalidated instead: the stream is rebuilt.
                 if err.kind() == cpal::ErrorKind::DeviceChanged {
                     tracing::info!("default output device changed; stream rerouted");
                 } else {
@@ -382,6 +399,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_quick_failures_add_up() {
+        assert_eq!(prior_recoveries(3, Duration::from_millis(200)), 3);
+        assert_eq!(prior_recoveries(3, STABLE_STREAM), 0);
+    }
 
     #[test]
     #[ignore]
