@@ -11,7 +11,7 @@ use crate::error::{AppError, AppResult, Rejection};
 use crate::library::Library;
 use crate::model::{Track, TrackOrigin};
 use crate::persistence::settings::{SearchProvider, SettingsStore};
-use crate::util::text::clean_video_title;
+use crate::util::text::{clean_video_title, tokens};
 use input::{parse_input, ParsedInput};
 use spotify::{SpotifyClient, SpotifyTrack};
 use ytdlp::{thumbnail_url, watch_url, YtDlp, YtSearchEntry, YtVideo};
@@ -187,17 +187,31 @@ pub fn unmatched_spotify_track(sp: SpotifyTrack) -> Track {
 }
 
 /// Best-effort artist/title split for a YouTube upload.
+///
+/// Titles are usually "Artist - Song", but some uploaders write "Song - Artist".
+/// When the uploading channel's name matches the right-hand side and not the
+/// left, the two halves are swapped.
 pub fn split_artist_title(title: &str, channel: &str) -> (String, String) {
     let cleaned = clean_video_title(title);
+    let channel = channel.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim();
     for sep in [" - ", " – ", " — ", " | "] {
-        if let Some((artist, song)) = cleaned.split_once(sep) {
-            if !artist.trim().is_empty() && !song.trim().is_empty() {
-                return (artist.trim().to_owned(), song.trim().to_owned());
+        if let Some((left, right)) = cleaned.split_once(sep) {
+            let (left, right) = (left.trim(), right.trim());
+            if !left.is_empty() && !right.is_empty() {
+                if names_channel(right, channel) && !names_channel(left, channel) {
+                    return (right.to_owned(), left.to_owned());
+                }
+                return (left.to_owned(), right.to_owned());
             }
         }
     }
-    let channel = channel.trim_end_matches(" - Topic").trim_end_matches("VEVO").trim();
     (channel.to_owned(), cleaned)
+}
+
+/// True when every word of `channel` appears in `part`.
+fn names_channel(part: &str, channel: &str) -> bool {
+    let wanted = tokens(channel);
+    !wanted.is_empty() && wanted.is_subset(&tokens(part))
 }
 
 fn track_from_video(v: YtVideo) -> Track {
@@ -243,5 +257,23 @@ mod tests {
             ("Rick Astley".into(), "Never Gonna Give You Up".into())
         );
         assert_eq!(split_artist_title("Blinding Lights", "The Weeknd - Topic"), ("The Weeknd".into(), "Blinding Lights".into()));
+    }
+
+    #[test]
+    fn swaps_song_dash_artist_when_channel_is_on_the_right() {
+        assert_eq!(
+            split_artist_title("Sleigh Ride (Indian Version) – Vindaloo Singh 🎄🎅", "Vindaloo Singh"),
+            ("Vindaloo Singh 🎄🎅".into(), "Sleigh Ride (Indian Version)".into())
+        );
+        // Channel on the left (or on both sides) keeps the usual order.
+        assert_eq!(
+            split_artist_title("Daft Punk - Daft Punk Is Playing at My House", "Daft Punk"),
+            ("Daft Punk".into(), "Daft Punk Is Playing at My House".into())
+        );
+        // Unrelated channel (a label or re-uploader) keeps the usual order.
+        assert_eq!(
+            split_artist_title("Rick Astley - Never Gonna Give You Up", "Some Music Channel"),
+            ("Rick Astley".into(), "Never Gonna Give You Up".into())
+        );
     }
 }

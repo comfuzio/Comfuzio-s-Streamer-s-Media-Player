@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -14,6 +14,11 @@ use crate::persistence::settings::SettingsStore;
 
 const METADATA_TIMEOUT: Duration = Duration::from_secs(45);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// YouTube intermittently answers 403 on media URLs; a fresh extraction usually works.
+const DOWNLOAD_ATTEMPTS: u32 = 3;
+/// JavaScript runtimes yt-dlp can use for YouTube extraction, preferred first
+/// (yt-dlp's `--js-runtimes` name, executable name).
+const JS_RUNTIMES: &[(&str, &str)] = &[("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")];
 
 /// Audio-only formats our decoder (Symphonia) understands, best first.
 /// YouTube's AAC (`m4a`, itag 140 / 141 for Premium) is the reliable choice.
@@ -118,15 +123,13 @@ impl YtDlp {
                 Err(AppError::YtDlp(format!("configured yt-dlp path does not exist: {}", p.display())))
             };
         }
-        let exe_name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
         if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) {
-            let sidecar = dir.join(exe_name);
+            let sidecar = dir.join(exe_name("yt-dlp"));
             if sidecar.is_file() {
                 return Ok(sidecar);
             }
         }
-        std::env::var_os("PATH")
-            .and_then(|paths| std::env::split_paths(&paths).map(|d| d.join(exe_name)).find(|p| p.is_file()))
+        find_on_path("yt-dlp")
             .ok_or_else(|| AppError::YtDlp("yt-dlp executable not found (sidecar missing and not on PATH)".into()))
     }
 
@@ -136,7 +139,7 @@ impl YtDlp {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .args(["--ignore-config", "--no-warnings", "--no-color"]);
+            .args(["--ignore-config", "--no-color"]);
         #[cfg(windows)]
         {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -148,7 +151,9 @@ impl YtDlp {
         } else if let Some(browser) = &yt.cookies_from_browser {
             cmd.arg("--cookies-from-browser").arg(browser);
         }
-        if let Some(rt) = &yt.js_runtimes {
+        // Without a JS runtime yt-dlp falls back to YouTube clients whose media
+        // URLs often answer 403, so use one found on PATH when none is configured.
+        if let Some(rt) = yt.js_runtimes.as_deref().or(detected_js_runtime()) {
             cmd.arg("--js-runtimes").arg(rt);
         }
         Ok(cmd)
@@ -159,9 +164,15 @@ impl YtDlp {
         let output = tokio::time::timeout(timeout, child.wait_with_output())
             .await
             .map_err(|_| AppError::YtDlp(format!("timed out after {}s", timeout.as_secs())))??;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
         if output.status.success() {
+            if !stderr.is_empty() {
+                tracing::debug!(%stderr, "yt-dlp warnings");
+            }
             Ok(output.stdout)
         } else {
+            tracing::warn!(%stderr, "yt-dlp failed");
             Err(AppError::YtDlp(summarize_stderr(&output.stderr)))
         }
     }
@@ -209,7 +220,22 @@ impl YtDlp {
     }
 
     /// Downloads the best decodable audio-only stream into `dir` and returns the file path.
+    /// Transient failures (YouTube's intermittent 403s, 5xx) are retried.
     pub async fn download_audio(&self, video_id: &str, dir: &Path) -> AppResult<PathBuf> {
+        let mut attempt = 1;
+        loop {
+            match self.download_audio_once(video_id, dir).await {
+                Err(AppError::YtDlp(msg)) if attempt < DOWNLOAD_ATTEMPTS && is_transient(&msg) => {
+                    tracing::warn!(video_id, attempt, %msg, "yt-dlp download failed, retrying");
+                    tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+                    attempt += 1;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn download_audio_once(&self, video_id: &str, dir: &Path) -> AppResult<PathBuf> {
         let template = dir.join("%(id)s.%(ext)s");
         let url = watch_url(video_id);
         let mut cmd = self.command()?;
@@ -232,6 +258,43 @@ impl YtDlp {
     }
 }
 
+fn exe_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let exe = exe_name(name);
+    std::env::split_paths(&std::env::var_os("PATH")?).map(|d| d.join(&exe)).find(|p| p.is_file())
+}
+
+/// First JS runtime found on PATH, as a `--js-runtimes` value (`name:path`). Looked up once.
+fn detected_js_runtime() -> Option<&'static str> {
+    static DETECTED: OnceLock<Option<String>> = OnceLock::new();
+    DETECTED
+        .get_or_init(|| {
+            let found = JS_RUNTIMES
+                .iter()
+                .find_map(|(runtime, exe)| find_on_path(exe).map(|p| format!("{runtime}:{}", p.display())));
+            match &found {
+                Some(rt) => tracing::info!(runtime = %rt, "yt-dlp JS runtime"),
+                None => tracing::warn!(
+                    "no JavaScript runtime (deno, node, bun, qjs) found on PATH; YouTube downloads may fail with HTTP 403. Install deno or set Settings > yt-dlp JS runtimes"
+                ),
+            }
+            found
+        })
+        .as_deref()
+}
+
+/// Failures worth retrying with a fresh extraction.
+fn is_transient(msg: &str) -> bool {
+    msg.contains("HTTP Error 403") || msg.contains("HTTP Error 5")
+}
+
 /// Reduces yt-dlp stderr to its most relevant line.
 fn summarize_stderr(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
@@ -239,7 +302,7 @@ fn summarize_stderr(stderr: &[u8]) -> String {
         .lines()
         .rev()
         .find(|l| l.contains("ERROR"))
-        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty()))
+        .or_else(|| text.lines().rev().find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("WARNING:")))
         .unwrap_or("unknown error");
     line.trim().trim_start_matches("ERROR:").trim().chars().take(300).collect()
 }
