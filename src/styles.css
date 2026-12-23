@@ -208,8 +208,9 @@ label.check { flex-direction: row !important; align-items: center; gap: 0.55rem 
 .preview-frame .empty { padding-top: 6rem; }
 
 /* ---------------------------------------------------------------- notices */
-.notices { position: fixed; right: 1.25rem; bottom: 1.25rem; display: flex; flex-direction: column; gap: 0.5rem; max-width: 420px; z-index: 10; }
-.notice { justify-content: flex-start; text-align: left; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); box-shadow: 0 8px 28px #0006; padding: 0.7rem 0.9rem; animation: notice-in 0.25s ease; }
+.notices { position: fixed; right: 1.25rem; bottom: 1.25rem; display: flex; flex-direction: column; gap: 0.5rem; max-width: min(420px, calc(100vw - 2.5rem)); z-index: 10; }
+/* Notices are buttons (click to dismiss); undo the global nowrap so long errors wrap inside the window. */
+.notice { justify-content: flex-start; text-align: left; white-space: normal; overflow-wrap: anywhere; background: var(--card); border: 1px solid var(--border); border-left: 4px solid var(--accent); box-shadow: 0 8px 28px #0006; padding: 0.7rem 0.9rem; animation: notice-in 0.25s ease; }
 .notice-error { border-left-color: var(--danger); }
 .notice-warning { border-left-color: var(--warn); }
 @keyframes notice-in { from { opacity: 0; transform: translateY(8px); } }
