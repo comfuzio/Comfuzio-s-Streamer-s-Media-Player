@@ -6,7 +6,7 @@ authors = ["Comfuzio"]
 license-file = "../LICENSE"
 repository = "https://github.com/comfuzio/Comfuzio-s-Streamer-s-Media-Player"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.94"
 publish = false
 
 [lib]
@@ -17,10 +17,10 @@ crate-type = ["rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2.13", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
-tauri-plugin-dialog = "2"
+tauri-plugin-dialog = "2.9"
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 
