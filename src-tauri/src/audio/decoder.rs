@@ -8,14 +8,15 @@ use std::time::Duration;
 
 use ringbuf::traits::Producer;
 use ringbuf::HeapProd;
-use rubato::{FftFixedIn, Resampler};
-use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Fft, FixedSync, Indexing, Resampler};
+use symphonia::core::codecs::audio::AudioDecoderOptions;
+use symphonia::core::codecs::CodecParameters;
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
+use symphonia::core::formats::probe::Hint;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
-use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 const RESAMPLE_CHUNK: usize = 1024;
@@ -95,7 +96,7 @@ fn push_all(prod: &mut HeapProd<f32>, mut data: &[f32], stop: &AtomicBool) -> bo
     true
 }
 
-/// Converts stereo planar → device layout (interleaved) and pushes it.
+/// Converts interleaved stereo → device layout (interleaved) and pushes it.
 struct Sink<'a> {
     prod: &'a mut HeapProd<f32>,
     stop: &'a AtomicBool,
@@ -106,16 +107,16 @@ struct Sink<'a> {
 }
 
 impl Sink<'_> {
-    fn write(&mut self, left: &[f32], right: &[f32]) -> bool {
-        let skip = self.trim_frames.min(left.len());
+    fn write(&mut self, stereo: &[f32]) -> bool {
+        let skip = self.trim_frames.min(stereo.len() / 2);
         self.trim_frames -= skip;
         self.scratch.clear();
-        for (l, r) in left[skip..].iter().zip(&right[skip..]) {
+        for &[l, r] in stereo[skip * 2..].as_chunks::<2>().0 {
             match self.out_channels {
                 1 => self.scratch.push((l + r) * 0.5),
                 n => {
-                    self.scratch.push(*l);
-                    self.scratch.push(*r);
+                    self.scratch.push(l);
+                    self.scratch.push(r);
                     self.scratch.extend(std::iter::repeat_n(0.0, n - 2));
                 }
             }
@@ -131,38 +132,33 @@ fn decode(job: &DecodeJob<'_>, prod: &mut HeapProd<f32>, state: &SessionState) -
     if let Some(ext) = job.path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
     }
-    let probed = symphonia::default::get_probe()
-        .format(&hint, mss, &FormatOptions { enable_gapless: true, ..Default::default() }, &MetadataOptions::default())
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .map_err(|e| format!("unsupported audio container: {e}"))?;
-    let mut format = probed.format;
 
-    let track = format
-        .tracks()
-        .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
-        .ok_or("no audio track in file")?;
+    let track = format.default_track(TrackType::Audio).ok_or("no audio track in file")?;
     let track_id = track.id;
-    let params = track.codec_params.clone();
+    let Some(CodecParameters::Audio(params)) = track.codec_params.clone() else {
+        return Err("no audio track in file".into());
+    };
     let src_rate = params.sample_rate.ok_or("audio track has no sample rate")?;
     let mut decoder = symphonia::default::get_codecs()
-        .make(&params, &DecoderOptions::default())
+        .make_audio_decoder(&params, &AudioDecoderOptions::default().gapless(true))
         .map_err(|e| format!("unsupported audio codec: {e}"))?;
 
-    let mut skip_until_ts = 0u64;
+    let mut skip_until_ts = 0i64;
     if job.start_ms > 0 {
+        let time = Time::try_from_secs_f64(job.start_ms as f64 / 1000.0).ok_or("invalid seek position")?;
         let seeked = format
-            .seek(
-                SeekMode::Accurate,
-                SeekTo::Time { time: Time::from(job.start_ms as f64 / 1000.0), track_id: Some(track_id) },
-            )
+            .seek(SeekMode::Accurate, SeekTo::Time { time, track_id: Some(track_id) })
             .map_err(|e| format!("seek failed: {e}"))?;
-        skip_until_ts = seeked.required_ts;
+        skip_until_ts = seeked.required_ts.get();
         decoder.reset();
     }
 
     let mut resampler = if src_rate != job.out_rate {
         Some(
-            FftFixedIn::<f32>::new(src_rate as usize, job.out_rate as usize, RESAMPLE_CHUNK, 2, 2)
+            Fft::<f32>::new(src_rate as usize, job.out_rate as usize, RESAMPLE_CHUNK, 2, FixedSync::Input)
                 .map_err(|e| format!("resampler init failed: {e}"))?,
         )
     } else {
@@ -175,20 +171,25 @@ fn decode(job: &DecodeJob<'_>, prod: &mut HeapProd<f32>, state: &SessionState) -
         trim_frames: resampler.as_ref().map(|r| r.output_delay()).unwrap_or(0),
         scratch: Vec::with_capacity(RESAMPLE_CHUNK * 8),
     };
-    let mut pending: [Vec<f32>; 2] = [Vec::with_capacity(RESAMPLE_CHUNK * 4), Vec::with_capacity(RESAMPLE_CHUNK * 4)];
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    // Decoded audio folded to interleaved stereo, waiting for the resampler.
+    let mut pending: Vec<f32> = Vec::with_capacity(RESAMPLE_CHUNK * 8);
+    let mut resampled: Vec<f32> = vec![0.0; resampler.as_ref().map_or(0, |r| r.output_frames_max() * 2)];
+    let mut samples: Vec<f32> = Vec::new();
+    // Frames fed to / produced by the resampler, to emit exactly the expected length at the end.
+    let (mut frames_in, mut frames_out) = (0usize, 0usize);
 
     loop {
         if state.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let packet = match format.next_packet() {
-            Ok(p) => p,
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(SymphoniaError::ResetRequired) => break,
             Err(e) => return Err(format!("read error: {e}")),
         };
-        if packet.track_id() != track_id {
+        if packet.track_id != track_id {
             continue;
         }
         let decoded = match decoder.decode(&packet) {
@@ -199,66 +200,91 @@ fn decode(job: &DecodeJob<'_>, prod: &mut HeapProd<f32>, state: &SessionState) -
             }
             Err(e) => return Err(format!("decode error: {e}")),
         };
-        let spec = *decoded.spec();
         let frames = decoded.frames();
         if frames == 0 {
             continue;
         }
-        let buf = match &mut sample_buf {
-            Some(b) if b.capacity() >= decoded.capacity() * spec.channels.count() => b,
-            slot => slot.insert(SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)),
-        };
-        buf.copy_interleaved_ref(decoded);
-        let channels = spec.channels.count().max(1);
+        let channels = decoded.spec().channels().count().max(1);
+        decoded.copy_to_vec_interleaved(&mut samples);
 
         // After an accurate seek, drop frames that precede the target.
         let mut first_frame = 0usize;
-        if packet.ts() < skip_until_ts {
-            let skip = (skip_until_ts - packet.ts()) as usize;
+        let pts = packet.pts.get();
+        if pts < skip_until_ts {
+            let skip = (skip_until_ts - pts) as usize;
             if skip >= frames {
                 continue;
             }
             first_frame = skip;
         }
-        for frame in buf.samples()[first_frame * channels..frames * channels].chunks_exact(channels) {
+        for frame in samples[first_frame * channels..frames * channels].chunks_exact(channels) {
             let (l, r) = to_stereo(frame);
-            pending[0].push(l);
-            pending[1].push(r);
+            pending.push(l);
+            pending.push(r);
         }
 
         match resampler.as_mut() {
             Some(rs) => {
-                while pending[0].len() >= rs.input_frames_next() {
+                while pending.len() / 2 >= rs.input_frames_next() {
                     let need = rs.input_frames_next();
-                    let chunk: Vec<Vec<f32>> = pending.iter_mut().map(|ch| ch.drain(..need).collect()).collect();
-                    let out = rs.process(&chunk, None).map_err(|e| format!("resample error: {e}"))?;
-                    if !sink.write(&out[0], &out[1]) {
+                    let produced = resample_chunk(rs, &pending[..need * 2], need, &mut resampled)?;
+                    pending.drain(..need * 2);
+                    frames_in += need;
+                    frames_out += produced;
+                    if !sink.write(&resampled[..produced * 2]) {
                         return Ok(());
                     }
                 }
             }
             None => {
-                if !sink.write(&pending[0], &pending[1]) {
+                if !sink.write(&pending) {
                     return Ok(());
                 }
-                pending[0].clear();
-                pending[1].clear();
+                pending.clear();
             }
         }
     }
 
-    // Flush the resampler tail.
+    // Flush: feed what is left (padded with silence), then pump out the
+    // resampler's delayed tail until the expected output length is reached.
     if let Some(rs) = resampler.as_mut() {
-        if !pending[0].is_empty() {
-            let out = rs.process_partial(Some(&pending[..]), None).map_err(|e| format!("resample error: {e}"))?;
-            if !sink.write(&out[0], &out[1]) {
+        let remaining = pending.len() / 2;
+        let expected = ((frames_in + remaining) as f64 * rs.resample_ratio()).ceil() as usize + rs.output_delay();
+        let mut real = remaining;
+        while frames_out < expected {
+            let need = rs.input_frames_next();
+            pending.resize(need * 2, 0.0);
+            let produced = resample_partial(rs, &pending, need, real, &mut resampled)?;
+            pending.clear();
+            real = 0;
+            if produced == 0 {
+                break;
+            }
+            let keep = produced.min(expected - frames_out);
+            frames_out += produced;
+            if !sink.write(&resampled[..keep * 2]) {
                 return Ok(());
             }
         }
-        let tail = rs.process_partial(None::<&[Vec<f32>]>, None).map_err(|e| format!("resample error: {e}"))?;
-        sink.write(&tail[0], &tail[1]);
     }
     Ok(())
+}
+
+/// Resamples one full chunk of interleaved stereo; returns the frames written to `out`.
+fn resample_chunk(rs: &mut Fft<f32>, input: &[f32], frames: usize, out: &mut [f32]) -> Result<usize, String> {
+    resample_partial(rs, input, frames, frames, out)
+}
+
+/// Like [`resample_chunk`], but only the first `real` of `frames` input frames are audio.
+fn resample_partial(rs: &mut Fft<f32>, input: &[f32], frames: usize, real: usize, out: &mut [f32]) -> Result<usize, String> {
+    let input = InterleavedSlice::new(input, 2, frames).map_err(|e| format!("resample error: {e}"))?;
+    let out_frames = out.len() / 2;
+    let mut output = InterleavedSlice::new_mut(out, 2, out_frames).map_err(|e| format!("resample error: {e}"))?;
+    let indexing = Indexing::new().partial_len(real);
+    let (_, produced) = rs
+        .process_into_buffer(&input, &mut output, Some(&indexing))
+        .map_err(|e| format!("resample error: {e}"))?;
+    Ok(produced)
 }
 
 /// Opt-in tests against a real file: `COMFUZIO_TEST_AUDIO=path cargo test -- --ignored`.

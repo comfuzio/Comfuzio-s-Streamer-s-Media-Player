@@ -329,7 +329,7 @@ where
 
     device
         .build_output_stream(
-            config,
+            *config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let n = data.len();
                 if scratch.len() < n {
