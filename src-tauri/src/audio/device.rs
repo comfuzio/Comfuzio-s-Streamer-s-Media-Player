@@ -3,21 +3,14 @@ use cpal::traits::{DeviceTrait, HostTrait};
 use crate::error::{AppError, AppResult};
 use crate::model::OutputDevice;
 
-/// Human-readable device name, matching what cpal 0.16's `name()` returned so
-/// output devices saved in settings by name keep matching.
+/// Human-readable device name, as saved in settings.
 ///
-/// On Windows, cpal 0.17's `name()` is the short endpoint description
-/// ("Speakers"), which is ambiguous: two endpoints such as "Speakers (HyperX
-/// Cloud III S Wireless)" and "Speakers (NVIDIA Broadcast)" would collapse into
-/// one entry. The full FriendlyName that 0.16 returned is the first `extended`
-/// line, so prefer it there.
+/// Since cpal 0.18 this is the full endpoint FriendlyName on Windows
+/// ("Speakers (HyperX Cloud III S Wireless)"), the same string cpal 0.16
+/// returned, so names saved by every earlier version keep matching. (cpal 0.17
+/// briefly returned only the short description, "Speakers".)
 fn device_name(device: &cpal::Device) -> Option<String> {
-    let description = device.description().ok()?;
-    #[cfg(windows)]
-    if let Some(friendly) = description.extended().first().filter(|s| !s.trim().is_empty()) {
-        return Some(friendly.clone());
-    }
-    Some(description.name().to_string())
+    Some(device.description().ok()?.name().to_string())
 }
 
 pub fn list_output_devices() -> AppResult<Vec<OutputDevice>> {

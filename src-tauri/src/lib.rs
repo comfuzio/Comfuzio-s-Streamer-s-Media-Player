@@ -30,6 +30,13 @@ pub fn run() {
         )
         .init();
 
+    // tokio-tungstenite takes rustls's process-wide provider, and rustls refuses
+    // to guess when more than one backend is compiled in (ring comes in through
+    // tokio-tungstenite). aws-lc-rs supports post-quantum key exchange.
+    if rustls::crypto::aws_lc_rs::default_provider().install_default().is_err() {
+        tracing::warn!("a rustls crypto provider was already installed");
+    }
+
     let builder = tauri::Builder::default();
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(tauri_plugin_autostart::init(

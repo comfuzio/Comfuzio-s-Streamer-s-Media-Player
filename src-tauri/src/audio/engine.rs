@@ -329,7 +329,7 @@ where
 
     device
         .build_output_stream(
-            config,
+            *config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
                 let n = data.len();
                 if scratch.len() < n {
@@ -363,7 +363,16 @@ where
                     cb_state.ended.store(true, Ordering::Release);
                 }
             },
-            move |err| err_state.set_stream_error(err.to_string()),
+            move |err: cpal::Error| {
+                // A stream on the default device follows a new system default by
+                // itself (WASAPI) and only reports it; rebuilding would glitch and
+                // count towards MAX_STREAM_RECOVERIES.
+                if err.kind() == cpal::ErrorKind::DeviceChanged {
+                    tracing::info!("default output device changed; stream rerouted");
+                } else {
+                    err_state.set_stream_error(err.to_string());
+                }
+            },
             None,
         )
         .map_err(|e| AppError::Audio(format!("cannot open output stream: {e}")))
